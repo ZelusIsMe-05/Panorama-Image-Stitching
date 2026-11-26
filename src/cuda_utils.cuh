@@ -2,8 +2,10 @@
 // cuda_utils.cuh - CUDA error checks, event timer and device info (V1+)
 //
 // Author  : Dang Le Duc Thinh (23120360)
+// Update  : Tran Nguyen Tri Thanh (23120356), device buffers for Stage 2.
 // Sources : interfaces from the CSC14120 project starter notebook;
-//           no other external code.
+//           CHECK/timer/device-query conventions from Ref/Demo/02-MatAdd.cu
+//           and 05-MemoryDemo.cu; developed with Codex assistance.
 // ============================================================================
 #ifndef CUDA_UTILS_CUH
 #define CUDA_UTILS_CUH
@@ -12,6 +14,8 @@
 #include <iostream>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <stdexcept>
 
 // ============================================================================
 // CUDA Error Checking Macro
@@ -58,6 +62,9 @@ struct GpuTimer {
         if (stop_event) cudaEventDestroy(stop_event);
     }
 
+    GpuTimer(const GpuTimer&) = delete;
+    GpuTimer& operator=(const GpuTimer&) = delete;
+
     void start(cudaStream_t stream = 0) {
         CHECK_CUDA_ERROR(cudaEventRecord(start_event, stream));
     }
@@ -88,6 +95,7 @@ inline void print_cuda_device_info() {
     }
 
     int dev_id = 0;
+    CHECK_CUDA_ERROR(cudaGetDevice(&dev_id));
     cudaDeviceProp prop;
     CHECK_CUDA_ERROR(cudaGetDeviceProperties(&prop, dev_id));
 
@@ -101,5 +109,36 @@ inline void print_cuda_device_info() {
     std::cout << "  Max Threads Per Block:  " << prop.maxThreadsPerBlock << "\n";
     std::cout << "============================================================\n";
 }
+
+// Owns one device allocation. Allocate outside timed kernels; keep the owner
+// alive until the consuming stream completes. No implicit copies/double frees.
+template <typename T>
+struct DeviceBuffer
+{
+    T* data = nullptr;
+    size_t size = 0;
+
+    DeviceBuffer() = default;
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    ~DeviceBuffer()
+    {
+        if (data != nullptr) cudaFree(data);
+    }
+
+    void allocate(size_t count)
+    {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::overflow_error("DeviceBuffer byte count overflow");
+        if (count == size) return;
+        if (data != nullptr) CHECK_CUDA_ERROR(cudaFree(data));
+        data = nullptr;
+        size = 0;
+        if (count != 0)
+            CHECK_CUDA_ERROR(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(T)));
+        size = count;
+    }
+};
 
 #endif // CUDA_UTILS_CUH
