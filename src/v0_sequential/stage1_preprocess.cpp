@@ -2,6 +2,7 @@
 // stage1_preprocess.cpp - Stage 1 (sequential): grayscale + separable Gaussian
 //
 // Author  : Dang Le Duc Thinh (23120360)
+// Update  : Gaussian weights shared with CUDA setup via stitch_helpers.h.
 // Sources : see stage1_preprocess.h. No external code.
 // ============================================================================
 #include "stage1_preprocess.h"
@@ -20,21 +21,7 @@ std::vector<float> make_gaussian_kernel(float sigma) {
 }
 
 std::vector<float> make_gaussian_kernel(float sigma, int radius) {
-    if (sigma <= 0.0f) radius = 0;
-    radius = std::max(radius, 0);
-    std::vector<float> kernel(2 * radius + 1, 1.0f);
-    if (radius == 0) return kernel;
-
-    // Weights in double, normalized to sum 1 so the blur preserves brightness.
-    std::vector<double> weights(kernel.size());
-    double sum = 0.0;
-    for (int i = -radius; i <= radius; ++i) {
-        weights[i + radius] = std::exp(-static_cast<double>(i) * i / (2.0 * sigma * sigma));
-        sum += weights[i + radius];
-    }
-    for (size_t i = 0; i < kernel.size(); ++i)
-        kernel[i] = static_cast<float>(weights[i] / sum);
-    return kernel;
+    return make_gaussian_weights(sigma, radius);
 }
 
 void convert_to_gray(const Image& src, GrayImage& dst) {

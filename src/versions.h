@@ -2,6 +2,7 @@
 // versions.h - One pipeline function per version (run_v0, run_v1, ...)
 //
 // Author  : Dang Le Duc Thinh (23120360)
+// Update  : project team, CUDA version scaffolding with Codex assistance.
 // Sources : interfaces from the CSC14120 project starter notebook;
 //           no other external code.
 // ============================================================================
@@ -29,10 +30,28 @@ bool run_v0(
 );
 
 /**
- * Version 1: Basic CUDA parallelization across all 6 stages.
+ * Version 1: Basic CUDA across all 6 stages (scaffold only; CLI disabled).
  */
 
 bool run_v1(
+    const Image& imgA,
+    const Image& imgB,
+    Image& output,
+    StageTimings& timings,
+    const StitchConfig& config = StitchConfig()
+);
+
+/**
+ * Optimized CUDA versions, scaffolds only until integration and validation.
+*/
+bool run_v2(
+    const Image& imgA,
+    const Image& imgB,
+    Image& output,
+    StageTimings& timings,
+    const StitchConfig& config = StitchConfig()
+);
+bool run_v3(
     const Image& imgA,
     const Image& imgB,
     Image& output,
