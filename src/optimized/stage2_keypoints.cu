@@ -1,5 +1,5 @@
 // ============================================================================
-// stage2_keypoints.cu - Stage 2 (CUDA V1): Harris + NMS + Grid Top-K
+// stage2_keypoints.cu - Stage 2 (CUDA V1/V2): Harris + NMS + Grid Top-K
 //
 // Author  : Tran Nguyen Tri Thanh (23120356)
 // Sources : Harris & Stephens 1988 (see stitch_helpers.h).
@@ -9,10 +9,6 @@
 //           block reduction, followed here by additional kernel passes.
 //           Project helpers/comparator reused; developed with Codex assistance.
 //
-// V1 keeps stencil data in global memory. Shared memory is used only for the
-// basic max reduction. One thread/cell selects K points, then one device thread
-// packs cells in order. These intentionally simple steps are profiling targets,
-// not claimed V2/V3 optimizations. No CPU selection or per-stage D2H is needed.
 // ============================================================================
 #include "stage2_keypoints.cuh"
 
@@ -24,6 +20,8 @@
 namespace
 {
 const int kBlockSize = 256; // Power of two: required by the reduction below.
+constexpr int kSobelTileX = 32;
+constexpr int kSobelTileY = 8;
 
 int block_count(int n)
 {
@@ -46,7 +44,6 @@ void validate_workspace(const StitchConfig& cfg, const Stage2CudaWorkspace& work
         throw std::invalid_argument("Stage 2 CUDA neighborhood index overflow");
 }
 
-// One thread/pixel; sobel_at applies the same replicated borders and 1/8 scale.
 __global__ void sobel_products_kernel_v1(const float* gray, int width, int height,
                                         int n, float* xx, float* yy, float* xy)
 {
@@ -61,7 +58,37 @@ __global__ void sobel_products_kernel_v1(const float* gray, int width, int heigh
     }
 }
 
-// Separate horizontal and vertical passes; no in-place read/write within a pass.
+__global__ void sobel_products_kernel_v2(const float* gray, int width, int height,
+                                        float* xx, float* yy, float* xy)
+{
+    constexpr int pitch = kSobelTileX + 2;
+    constexpr int rows = kSobelTileY + 2;
+    __shared__ float tile[pitch * rows];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int tid = ty * kSobelTileX + tx;
+    const int x0 = blockIdx.x * kSobelTileX;
+    const int y0 = blockIdx.y * kSobelTileY;
+    for (int j = tid; j < pitch * rows; j += kSobelTileX * kSobelTileY)
+    {
+        // Widen before adding halo offsets, even for very large valid images.
+        const long long sx = static_cast<long long>(x0) + j % pitch - 1;
+        const long long sy = static_cast<long long>(y0) + j / pitch - 1;
+        const int x = sx < 0 ? 0 : (sx >= width ? width - 1 : static_cast<int>(sx));
+        const int y = sy < 0 ? 0 : (sy >= height ? height - 1 : static_cast<int>(sy));
+        tile[j] = gray[static_cast<size_t>(y) * width + x];
+    }
+    __syncthreads();
+    if (tx < width - x0 && ty < height - y0)
+    {
+        float gx, gy;
+        sobel_at(tile, pitch, rows, tx + 1, ty + 1, gx, gy);
+        const size_t i = static_cast<size_t>(y0 + ty) * width + x0 + tx;
+        xx[i] = gx * gx;
+        yy[i] = gy * gy;
+        xy[i] = gx * gy;
+    }
+}
+
 __global__ void tensor_row_kernel_v1(const float* in, int width, int n,
                                      const float* kernel, int radius, float* out)
 {
@@ -85,9 +112,6 @@ __global__ void harris_response_kernel_v1(const float* xx, const float* yy,
     if (i < n) out[i] = harris_response(xx[i], yy[i], xy[i], k);
 }
 
-// First pass masks the border; subsequent passes reduce block maxima.
-// Neutral 0 matches max_in_region in V0, including flat/negative-only maps.
-// Tail threads load 0 and still encounter EVERY barrier (no early return).
 __global__ void max_response_kernel_v1(const float* in, int n, int width,
                                        int height, int border, bool first_pass,
                                        float* block_max)
@@ -113,7 +137,6 @@ __global__ void max_response_kernel_v1(const float* in, int n, int width,
     if (tid == 0) block_max[blockIdx.x] = values[0];
 }
 
-// One thread/pixel writes every mask element, including invalid border pixels.
 __global__ void nms_kernel_v1(const float* response, int width, int height, int n,
                               int border, int radius, float alpha,
                               const float* maximum, uint8_t* mask)
@@ -129,8 +152,6 @@ __global__ void nms_kernel_v1(const float* response, int width, int height, int 
     }
 }
 
-// One thread owns each cell's sorted list in global memory: no atomic races,
-// no fixed-size local K array, no first-arrival truncation of candidates.
 __global__ void grid_top_k_kernel_v1(const float* response, const uint8_t* mask,
                                      int width, int height, int cells_x, int cells,
                                      int cell_size, int k, Keypoint* points, int* counts)
@@ -164,8 +185,6 @@ __global__ void grid_top_k_kernel_v1(const float* response, const uint8_t* mask,
     counts[c] = count;
 }
 
-// V1 reference packing: sequential on DEVICE, preserving cell and score order.
-// Count is overwritten on every invocation, including empty-image results.
 __global__ void pack_keypoints_kernel_v1(const Keypoint* cells, const int* counts,
                                         int num_cells, int k, Keypoint* out, int* total)
 {
@@ -178,8 +197,9 @@ __global__ void pack_keypoints_kernel_v1(const Keypoint* cells, const int* count
 } // namespace
 
 // ----------------------------------------------------------------------------
-// Host setup: allocate once, copy coefficients once; not part of kernel timing.
+// ============================= HOST SETUP ===================================
 // ----------------------------------------------------------------------------
+
 void initialize_stage2_cuda(int width, int height, const StitchConfig& cfg,
                            Stage2CudaWorkspace& work, cudaStream_t stream)
 {
@@ -227,18 +247,32 @@ void initialize_stage2_cuda(int width, int height, const StitchConfig& cfg,
     work.max_response = nullptr;
 }
 
-// ----------------------------------------------------------------------------
-// V1 launches: same stream orders every producer before its consumer.
-// ----------------------------------------------------------------------------
-void harris_response_map_v1(const float* gray, const StitchConfig& cfg,
-                            Stage2CudaWorkspace& work, cudaStream_t stream)
+static void harris_response_map_impl(const float* gray, const StitchConfig& cfg,
+                                     Stage2CudaWorkspace& work, cudaStream_t stream,
+                                     bool tiled_sobel)
 {
     validate_workspace(cfg, work);
     if (gray == nullptr) throw std::invalid_argument("Null Stage 2 CUDA grayscale input");
     const int n = work.num_pixels, width = work.width, height = work.height;
     const int blocks = block_count(n);
-    sobel_products_kernel_v1<<<blocks, kBlockSize, 0, stream>>>(
-        gray, width, height, n, work.tensor[0].data, work.tensor[1].data, work.tensor[2].data);
+    if (tiled_sobel)
+    {
+        // Very tall images retain the valid V1 path instead of an invalid launch.
+        const int tiles_y = (height - 1) / kSobelTileY + 1;
+        if (tiles_y <= 65535)
+        {
+            const dim3 threads(kSobelTileX, kSobelTileY);
+            const dim3 grid((width - 1) / kSobelTileX + 1, tiles_y);
+            sobel_products_kernel_v2<<<grid, threads, 0, stream>>>(
+                gray, width, height, work.tensor[0].data, work.tensor[1].data, work.tensor[2].data);
+        }
+        else
+            sobel_products_kernel_v1<<<blocks, kBlockSize, 0, stream>>>(
+                gray, width, height, n, work.tensor[0].data, work.tensor[1].data, work.tensor[2].data);
+    }
+    else
+        sobel_products_kernel_v1<<<blocks, kBlockSize, 0, stream>>>(
+            gray, width, height, n, work.tensor[0].data, work.tensor[1].data, work.tensor[2].data);
     CHECK_LAST_CUDA_ERROR();
     const int radius = static_cast<int>(work.gaussian.size / 2);
     if (radius > 0)
@@ -256,6 +290,16 @@ void harris_response_map_v1(const float* gray, const StitchConfig& cfg,
     harris_response_kernel_v1<<<blocks, kBlockSize, 0, stream>>>(
         work.tensor[0].data, work.tensor[1].data, work.tensor[2].data, n, cfg.harris_k, work.response.data);
     CHECK_LAST_CUDA_ERROR();
+}
+
+// ----------------------------------------------------------------------------
+// ============================== V1 ==========================================
+// ----------------------------------------------------------------------------
+
+void harris_response_map_v1(const float* gray, const StitchConfig& cfg,
+                            Stage2CudaWorkspace& work, cudaStream_t stream)
+{
+    harris_response_map_impl(gray, cfg, work, stream, false);
 }
 
 void select_keypoints_v1(const float* response, const StitchConfig& cfg,
@@ -300,5 +344,22 @@ void detect_keypoints_v1(const float* gray, const StitchConfig& cfg,
                          Stage2CudaWorkspace& work, cudaStream_t stream)
 {
     harris_response_map_v1(gray, cfg, work, stream);
+    select_keypoints_v1(work.response.data, cfg, work, stream);
+}
+
+// ----------------------------------------------------------------------------
+// ============================== V2 ==========================================
+// ----------------------------------------------------------------------------
+
+void harris_response_map_v2(const float* gray, const StitchConfig& cfg,
+                            Stage2CudaWorkspace& work, cudaStream_t stream)
+{
+    harris_response_map_impl(gray, cfg, work, stream, true);
+}
+
+void detect_keypoints_v2(const float* gray, const StitchConfig& cfg,
+                         Stage2CudaWorkspace& work, cudaStream_t stream)
+{
+    harris_response_map_v2(gray, cfg, work, stream);
     select_keypoints_v1(work.response.data, cfg, work, stream);
 }
