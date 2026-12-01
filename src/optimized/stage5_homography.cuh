@@ -1,16 +1,19 @@
 // ============================================================================
-// stage5_homography.cuh - GPU interface for V1/V2/V3
-//
-// Author  : Nguyen Dang Pha (23120315)
-// Update  : CUDA interface layout with Codex assistance.
-// Sources : existing project algorithm contract; see stitch_helpers.h.
+// stage5_homography.cuh - CUDA RANSAC interface (V1)
 // ============================================================================
 #ifndef STAGE5_HOMOGRAPHY_CUH
 #define STAGE5_HOMOGRAPHY_CUH
 
-#include "common.h"
-#include "stitch_helpers.h"
+#include "cuda_utils.cuh"
+#include "v0_sequential/stage5_homography.h"
 
-// Scaffold only. Add version-suffixed device stage entry points when implemented.
+/** Evaluates RANSAC hypotheses in parallel on CUDA. Least-squares refinement
+ * reuses the V0 host implementation after the best hypothesis is selected.
+ */
+RansacResult estimate_homography_cuda_v1(const std::vector<PointMatch>& matches,
+                                         const StitchConfig& cfg,
+                                         Homography& h,
+                                         std::vector<uint8_t>* inlier_mask = nullptr,
+                                         cudaStream_t stream = 0);
 
 #endif // STAGE5_HOMOGRAPHY_CUH

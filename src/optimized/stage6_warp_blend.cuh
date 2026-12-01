@@ -1,16 +1,17 @@
 // ============================================================================
-// stage6_warp_blend.cuh - GPU interface for V1/V2/V3
-//
-// Author  : Nguyen Dang Pha (23120315)
-// Update  : CUDA interface layout with Codex assistance.
-// Sources : existing project algorithm contract; see stitch_helpers.h.
+// stage6_warp_blend.cuh - CUDA cylindrical warp/blend interface (V1)
 // ============================================================================
 #ifndef STAGE6_WARP_BLEND_CUH
 #define STAGE6_WARP_BLEND_CUH
 
-#include "common.h"
-#include "stitch_helpers.h"
+#include "cuda_utils.cuh"
+#include "v0_sequential/stage6_warp_blend.h"
 
-// Scaffold only. Add version-suffixed device stage entry points when implemented.
+/** Builds the V0-compatible canvas/crop on the host and performs coverage and
+ * panorama pixel generation on CUDA. Returns false for invalid geometry.
+ */
+bool warp_and_blend_cuda_v1(const Image& a, const Image& b, const Homography& h,
+                            Image& panorama, bool crop = true,
+                            cudaStream_t stream = 0);
 
 #endif // STAGE6_WARP_BLEND_CUH
