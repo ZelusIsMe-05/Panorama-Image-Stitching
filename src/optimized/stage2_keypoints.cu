@@ -194,6 +194,31 @@ __global__ void pack_keypoints_kernel_v1(const Keypoint* cells, const int* count
             out[count++] = cells[static_cast<size_t>(c) * k + j];
     *total = count;
 }
+
+// Hillis-Steele scan pass. Each launch reads only the previous buffer, so
+// there are no inter-thread dependencies within a pass.
+__global__ void inclusive_scan_pass_v3(const int* in, int* out, int n, int offset)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        out[i] = in[i] + (i >= offset ? in[i - offset] : 0);
+}
+
+// One thread per cell copies its already-ranked Top-K points to the prefix
+// offset. Cell order and within-cell keypoint_better order are preserved.
+__global__ void pack_keypoints_v3(const Keypoint* cells, const int* counts,
+                                  const int* inclusive_offsets, int num_cells, int k,
+                                  Keypoint* out, int* total)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < num_cells)
+    {
+        const int start = inclusive_offsets[c] - counts[c];
+        for (int j = 0; j < counts[c]; ++j)
+            out[start + j] = cells[static_cast<size_t>(c) * k + j];
+    }
+    if (c == num_cells - 1) *total = inclusive_offsets[c];
+}
 } // namespace
 
 // ----------------------------------------------------------------------------
@@ -232,6 +257,8 @@ void initialize_stage2_cuda(int width, int height, const StitchConfig& cfg,
     work.cell_points.allocate(capacity);
     work.keypoints.allocate(std::min(capacity, static_cast<size_t>(n)));
     work.cell_counts.allocate(cells);
+    work.scan_a.allocate(cells);
+    work.scan_b.allocate(cells);
     work.count.allocate(1);
     CHECK_CUDA_ERROR(cudaMemcpyAsync(work.gaussian.data, kernel.data(), kernel.size() * sizeof(float),
                                      cudaMemcpyHostToDevice, stream));
@@ -362,4 +389,66 @@ void detect_keypoints_v2(const float* gray, const StitchConfig& cfg,
 {
     harris_response_map_v2(gray, cfg, work, stream);
     select_keypoints_v1(work.response.data, cfg, work, stream);
+}
+
+// ----------------------------------------------------------------------------
+// ============================ V3 ==========================================
+// ----------------------------------------------------------------------------
+
+void select_keypoints_v3(const float* response, const StitchConfig& cfg,
+                         Stage2CudaWorkspace& work, cudaStream_t stream)
+{
+    validate_workspace(cfg, work);
+    if (response == nullptr) throw std::invalid_argument("Null Stage 2 CUDA response input");
+
+    const int radius = cfg.harris_nms_radius;
+    const int border = std::max(cfg.keypoint_border, radius);
+    const float* input = response;
+    float* output = work.reduce_a.data;
+    int count = work.num_pixels;
+    bool first_pass = true;
+    do
+    {
+        const int blocks = block_count(count);
+        max_response_kernel_v1<<<blocks, kBlockSize, 0, stream>>>(
+            input, count, work.width, work.height, border, first_pass, output);
+        CHECK_LAST_CUDA_ERROR();
+        count = blocks;
+        input = output;
+        output = output == work.reduce_a.data ? work.reduce_b.data : work.reduce_a.data;
+        first_pass = false;
+    } while (count > 1);
+    work.max_response = input;
+
+    nms_kernel_v1<<<block_count(work.num_pixels), kBlockSize, 0, stream>>>(
+        response, work.width, work.height, work.num_pixels, border, radius,
+        cfg.harris_threshold_ratio, work.max_response, work.nms_mask.data);
+    CHECK_LAST_CUDA_ERROR();
+    grid_top_k_kernel_v1<<<block_count(work.num_cells), kBlockSize, 0, stream>>>(
+        response, work.nms_mask.data, work.width, work.height, work.cells_x,
+        work.num_cells, cfg.grid_cell_size, work.points_per_cell,
+        work.cell_points.data, work.cell_counts.data);
+    CHECK_LAST_CUDA_ERROR();
+
+    const int* scan_in = work.cell_counts.data;
+    int* scan_out = work.scan_a.data;
+    for (int offset = 1; offset < work.num_cells; offset <<= 1)
+    {
+        inclusive_scan_pass_v3<<<block_count(work.num_cells), kBlockSize, 0, stream>>>(
+            scan_in, scan_out, work.num_cells, offset);
+        CHECK_LAST_CUDA_ERROR();
+        scan_in = scan_out;
+        scan_out = scan_out == work.scan_a.data ? work.scan_b.data : work.scan_a.data;
+    }
+    pack_keypoints_v3<<<block_count(work.num_cells), kBlockSize, 0, stream>>>(
+        work.cell_points.data, work.cell_counts.data, scan_in, work.num_cells,
+        work.points_per_cell, work.keypoints.data, work.count.data);
+    CHECK_LAST_CUDA_ERROR();
+}
+
+void detect_keypoints_v3(const float* gray, const StitchConfig& cfg,
+                         Stage2CudaWorkspace& work, cudaStream_t stream)
+{
+    harris_response_map_v2(gray, cfg, work, stream);
+    select_keypoints_v3(work.response.data, cfg, work, stream);
 }

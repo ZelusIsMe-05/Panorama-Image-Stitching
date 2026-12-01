@@ -23,7 +23,7 @@ struct Stage2CudaWorkspace
     DeviceBuffer<float> reduce_a, reduce_b;
     DeviceBuffer<uint8_t> nms_mask;
     DeviceBuffer<Keypoint> cell_points, keypoints;
-    DeviceBuffer<int> cell_counts, count;
+    DeviceBuffer<int> cell_counts, scan_a, scan_b, count;
     // Non-owning alias to the last reduction result; valid after selection.
     const float* max_response = nullptr;
 };
@@ -44,6 +44,13 @@ void harris_response_map_v2(const float* gray, const StitchConfig& cfg,
                             Stage2CudaWorkspace& work, cudaStream_t stream = 0);
 
 void detect_keypoints_v2(const float* gray, const StitchConfig& cfg,
+                         Stage2CudaWorkspace& work, cudaStream_t stream = 0);
+
+/** V3 uses tiled Sobel and parallel prefix-sum packing of per-cell Top-K points. */
+void select_keypoints_v3(const float* response, const StitchConfig& cfg,
+                         Stage2CudaWorkspace& work, cudaStream_t stream = 0);
+
+void detect_keypoints_v3(const float* gray, const StitchConfig& cfg,
                          Stage2CudaWorkspace& work, cudaStream_t stream = 0);
 
 #endif // STAGE2_KEYPOINTS_CUH
