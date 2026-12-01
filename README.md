@@ -112,11 +112,11 @@ Mỗi file `stageN_*.h` gồm các hàm `HOST_DEVICE` tính cho **một** pixel 
 
 ### 6.2. Build
 ```bash
-# Colab / máy có CUDA (T4 -> sm_75); -O3 là bắt buộc vì nvcc không tự tối ưu code host
-nvcc -O3 -std=c++17 -arch=sm_75 -o stitch src/*.cu src/*.cpp
+# Máy có CUDA Toolkit (ví dụ Colab T4 -> sm_75); -O3 tối ưu phần host
+nvcc -O3 -std=c++17 -Isrc -Isrc/v0_sequential -Isrc/optimized -arch=sm_75 -o stitch src/main.cu src/optimized/*.cu src/stb_impl.cpp src/v0_sequential/*.cpp
 
 # Máy không có CUDA: build bản CPU (chỉ chạy được --version 0)
-g++ -O3 -std=c++17 -Isrc -x c++ src/main.cu -x none src/*.cpp -o stitch
+g++ -O3 -std=c++17 -Isrc -Isrc/v0_sequential -x c++ src/main.cu src/stb_impl.cpp src/v0_sequential/*.cpp -o stitch
 ```
 
 ### 6.3. Chạy
