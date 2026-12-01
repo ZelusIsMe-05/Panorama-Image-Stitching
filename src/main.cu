@@ -43,10 +43,7 @@ using PipelineFn = bool (*)(const Image&, const Image&, Image&, StageTimings&, c
 static PipelineFn select_version(int version) {
     switch (version) {
         case 0: return run_v0;
-#if defined(__CUDACC__)
-        case 1: return run_v1;
-        case 2: return run_v2;
-#endif
+        // case 1: return run_v1;   // TODO: enable when v1 is implemented
         default: return nullptr;
     }
 }
