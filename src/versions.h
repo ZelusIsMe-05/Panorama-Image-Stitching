@@ -30,7 +30,7 @@ bool run_v0(
 );
 
 /**
- * Version 1: Basic CUDA across all 6 stages (scaffold only; CLI disabled).
+ * Version 1: Basic CUDA pipeline across all 6 stages.
  */
 
 bool run_v1(
@@ -41,9 +41,7 @@ bool run_v1(
     const StitchConfig& config = StitchConfig()
 );
 
-/**
- * Optimized CUDA versions, scaffolds only until integration and validation.
-*/
+/** V2: tiled preprocessing, Harris and descriptor matching, plus optimized ORB. */
 bool run_v2(
     const Image& imgA,
     const Image& imgB,
