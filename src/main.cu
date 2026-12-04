@@ -46,6 +46,9 @@ static PipelineFn select_version(int version) {
 #if defined(__CUDACC__)
         case 1: return run_v1;
         case 2: return run_v2;
+        case 3: return run_v3;
+        case 4: return run_v4;
+        case 5: return run_v5;
 #endif
         default: return nullptr;
     }

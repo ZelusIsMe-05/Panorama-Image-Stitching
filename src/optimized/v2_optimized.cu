@@ -1,5 +1,21 @@
 // ============================================================================
-// v2_optimized.cu - V2 optimized CUDA pipeline
+// v2_optimized.cu - V2 CUDA pipeline: shared-memory tiling (midterm plan 7.3)
+//                   and the constant-memory ORB pattern (midterm section 3.3)
+//
+// Same pipeline as V1; only the memory-bound stencil/search kernels change:
+//   Stage 1  separable Gaussian with a tile + halo per pass
+//   Stage 2  tiled Sobel and tiled structure-tensor smoothing
+//   Stage 3  rotated test pattern read from constant memory
+//   Stage 4  train descriptors loaded once per block into shared memory
+// Stages 5 and 6 run the V1 kernels.
+//
+// Data stay on the device from the image upload to the matches. The host only
+// reads what V0's host code needs (the matches for the RANSAC normalization
+// and refinement, the coverage mask for the crop) and the final panorama.
+// Buffers are allocated before the timed stages; each stage is timed with
+// CUDA events (transfers are counted in the stage that issues them).
+// NVTX ranges S1..S6 mark the stages for Nsight Systems (per-stage kernel
+// and copy times); they cost nothing when no profiler is attached.
 // ============================================================================
 #include "versions.h"
 
@@ -9,10 +25,10 @@
 #include "stage4_matching.cuh"
 #include "stage5_homography.cuh"
 #include "stage6_warp_blend.cuh"
-#include "v0_sequential/stage4_matching.h"
+
+#include <nvtx3/nvToolsExt.h>
 
 #include <iostream>
-#include <vector>
 
 bool run_v2(const Image& imgA, const Image& imgB, Image& output,
             StageTimings& timings, const StitchConfig& config)
@@ -31,77 +47,86 @@ bool run_v2(const Image& imgA, const Image& imgB, Image& output,
                   << "  Input B: " << imgB.width << "x" << imgB.height << " (" << imgB.channels << " channels)\n";
     }
 
+    // Setup (not timed): device buffers and constant tables of every stage.
     const cudaStream_t stream = 0;
-    CpuTimer timer;
     Stage1CudaWorkspace s1a, s1b;
     Stage2CudaWorkspace s2a, s2b;
     Stage3CudaWorkspace s3a, s3b;
-
-    // Stage 1: keep the measured V1 path; the tiled V2 candidate was slower
-    // on GT1/medium, so V2 isolates the Stage 4 optimization.
+    Stage4CudaWorkspace s4;
+    Stage5CudaWorkspace s5;
     initialize_stage1_cuda(imgA.width, imgA.height, imgA.channels, config, s1a, stream);
     initialize_stage1_cuda(imgB.width, imgB.height, imgB.channels, config, s1b, stream);
-    timer.start();
-    upload_stage1_input(imgA, s1a, stream);
-    upload_stage1_input(imgB, s1b, stream);
-    preprocess_v1(s1a.image.data, config, s1a, stream);
-    preprocess_v1(s1b.image.data, config, s1b, stream);
-    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
-    timings.preprocess_ms = timer.elapsed_ms();
-
-    // Stage 2: keep V1 until profiling justifies its tiled alternative.
     initialize_stage2_cuda(imgA.width, imgA.height, config, s2a, stream);
     initialize_stage2_cuda(imgB.width, imgB.height, config, s2b, stream);
-    timer.start();
-    detect_keypoints_v1(s1a.gray.data, config, s2a, stream);
-    detect_keypoints_v1(s1b.gray.data, config, s2b, stream);
-    int countA = 0, countB = 0;
-    CHECK_CUDA_ERROR(cudaMemcpyAsync(&countA, s2a.count.data, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA_ERROR(cudaMemcpyAsync(&countB, s2b.count.data, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    const int capacityA = static_cast<int>(s2a.keypoints.size);
+    const int capacityB = static_cast<int>(s2b.keypoints.size);
+    initialize_stage3_cuda(imgA.width, imgA.height, capacityA, config, s3a, stream);
+    initialize_stage3_cuda(imgB.width, imgB.height, capacityB, config, s3b, stream);
+    initialize_stage4_cuda(capacityA, capacityB, s4);
+    initialize_stage5_cuda(capacityA, config, s5);
     CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+    GpuTimer timer;
+
+    // Stage 1: upload both images, then grayscale + tiled separable Gaussian.
+    nvtxRangePushA("S1");
+    timer.start(stream);
+    upload_stage1_input(imgA, s1a, stream);
+    upload_stage1_input(imgB, s1b, stream);
+    preprocess_v2(s1a.image.data, config, s1a, stream);
+    preprocess_v2(s1b.image.data, config, s1b, stream);
+    timer.stop(stream);
+    timings.preprocess_ms = timer.elapsed_ms();
+    nvtxRangePop();
+
+    // Stage 2: Harris with tiled Sobel and tensor smoothing, then V1 NMS + grid Top-K.
+    nvtxRangePushA("S2");
+    timer.start(stream);
+    detect_keypoints_v2(s1a.gray.data, config, s2a, stream);
+    detect_keypoints_v2(s1b.gray.data, config, s2b, stream);
+    timer.stop(stream);
     timings.detect_ms = timer.elapsed_ms();
+    nvtxRangePop();
 
-    // Stage 3: keep V1; constant-memory pattern access was slower in the GT1 measurement.
-    initialize_stage3_cuda(imgA.width, imgA.height, static_cast<int>(s2a.keypoints.size), config, s3a, stream);
-    initialize_stage3_cuda(imgB.width, imgB.height, static_cast<int>(s2b.keypoints.size), config, s3b, stream);
-    std::vector<Keypoint> kpsA(static_cast<size_t>(countA)), kpsB(static_cast<size_t>(countB));
-    std::vector<Descriptor> descA(static_cast<size_t>(countA)), descB(static_cast<size_t>(countB));
-    timer.start();
-    compute_descriptors_v1(s1a.gray.data, s2a.keypoints.data, s2a.count.data, config, s3a, stream);
-    compute_descriptors_v1(s1b.gray.data, s2b.keypoints.data, s2b.count.data, config, s3b, stream);
-    if (countA > 0) {
-        CHECK_CUDA_ERROR(cudaMemcpyAsync(kpsA.data(), s2a.keypoints.data, countA * sizeof(Keypoint), cudaMemcpyDeviceToHost, stream));
-        CHECK_CUDA_ERROR(cudaMemcpyAsync(descA.data(), s3a.descriptors.data, countA * sizeof(Descriptor), cudaMemcpyDeviceToHost, stream));
-    }
-    if (countB > 0) {
-        CHECK_CUDA_ERROR(cudaMemcpyAsync(kpsB.data(), s2b.keypoints.data, countB * sizeof(Keypoint), cudaMemcpyDeviceToHost, stream));
-        CHECK_CUDA_ERROR(cudaMemcpyAsync(descB.data(), s3b.descriptors.data, countB * sizeof(Descriptor), cudaMemcpyDeviceToHost, stream));
-    }
-    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+    // Stage 3: ORB descriptors on the device keypoints, pattern in constant memory.
+    nvtxRangePushA("S3");
+    timer.start(stream);
+    compute_descriptors_v2(s1a.gray.data, s2a.keypoints.data, s2a.count.data, config, s3a, stream);
+    compute_descriptors_v2(s1b.gray.data, s2b.keypoints.data, s2b.count.data, config, s3b, stream);
+    timer.stop(stream);
     timings.describe_ms = timer.elapsed_ms();
+    nvtxRangePop();
 
-    // Stage 4: V2 tiled CUDA descriptor search; point-coordinate assembly is host-side.
-    timer.start();
-    std::vector<Match> matches;
-    match_descriptors_cuda_v2(descA, descB, config, matches, stream);
-    std::vector<PointMatch> points;
-    matches_to_points(kpsA, kpsB, matches, points);
+    // Stage 4: brute-force Hamming matching with shared-memory train tiles.
+    nvtxRangePushA("S4");
+    timer.start(stream);
+    match_descriptors_cuda_v2(s3a.descriptors.data, s2a.keypoints.data, s2a.count.data,
+                              s3b.descriptors.data, s2b.keypoints.data, s2b.count.data, config, s4, stream);
+    timer.stop(stream);
     timings.match_ms = timer.elapsed_ms();
+    nvtxRangePop();
 
-    // Stage 5: shared CUDA RANSAC and V0 least-squares refinement on host.
-    timer.start();
+    // Stage 5: V1 parallel RANSAC.
+    nvtxRangePushA("S5");
+    timer.start(stream);
     Homography H;
-    const RansacResult ransac = estimate_homography_cuda_v1(points, config, H, nullptr, stream);
+    int num_matches = 0;
+    const RansacResult ransac = estimate_homography_cuda_v1(s4.points.data, s4.count.data, config, s5, H,
+                                                            num_matches, stream);
+    timer.stop(stream);
     timings.homography_ms = timer.elapsed_ms();
+    nvtxRangePop();
     if (verbose) {
+        int countA = 0, countB = 0;
+        CHECK_CUDA_ERROR(cudaMemcpy(&countA, s2a.count.data, sizeof(int), cudaMemcpyDeviceToHost));
+        CHECK_CUDA_ERROR(cudaMemcpy(&countB, s2b.count.data, sizeof(int), cudaMemcpyDeviceToHost));
         std::cout << "  Stage 2 (Harris)   : " << countA << " keypoints in A, " << countB << " in B\n";
-        std::cout << "  Stage 4 (matching) : " << matches.size() << " matches after ratio test"
+        std::cout << "  Stage 4 (matching) : " << num_matches << " matches after ratio test"
                   << (config.match_cross_check ? " + cross-check" : "") << "\n";
-        std::cout << "  Stage 5 (RANSAC)   : " << ransac.num_inliers << " inliers / " << points.size()
+        std::cout << "  Stage 5 (RANSAC)   : " << ransac.num_inliers << " inliers / " << num_matches
                   << " matches, " << ransac.iterations << " hypotheses\n";
     }
     if (!ransac.success) {
-        std::cerr << "[V2 Error] Homography estimation failed (" << points.size()
+        std::cerr << "[V2 Error] Homography estimation failed (" << num_matches
                   << " matches, at least 4 consistent ones are needed).\n";
         return false;
     }
@@ -110,13 +135,18 @@ bool run_v2(const Image& imgA, const Image& imgB, Image& output,
         for (int i = 0; i < 9; ++i) std::cout << H.m[i] << (i == 8 ? "]\n" : (i % 3 == 2 ? "; " : " "));
     }
 
-    timer.start();
-    const bool warped = warp_and_blend_cuda_v1(imgA, imgB, H, output, config.crop_to_covered, stream);
+    // Stage 6: V1 warp + blend from the images already on the device.
+    nvtxRangePushA("S6");
+    timer.start(stream);
+    const bool warped = warp_and_blend_cuda_v1(imgA, imgB, s1a.image.data, s1b.image.data, H, output,
+                                               config.crop_to_covered, stream);
+    timer.stop(stream);
     timings.warp_blend_ms = timer.elapsed_ms();
+    nvtxRangePop();
     if (!warped) {
         std::cerr << "[V2 Error] Warping failed: invalid homography or canvas.\n";
         return false;
     }
-    if (verbose) std::cout << "  Stage 6 (shared V1 warp)     : panorama " << output.width << "x" << output.height << "\n";
+    if (verbose) std::cout << "  Stage 6 (warp)     : panorama " << output.width << "x" << output.height << "\n";
     return true;
 }

@@ -30,9 +30,9 @@ bool run_v0(
 );
 
 /**
- * Version 1: Basic CUDA pipeline across all 6 stages.
+ * Version 1: basic CUDA pipeline across all 6 stages (one thread per output
+ * element, global memory); intermediate data stay on the device.
  */
-
 bool run_v1(
     const Image& imgA,
     const Image& imgB,
@@ -41,7 +41,9 @@ bool run_v1(
     const StitchConfig& config = StitchConfig()
 );
 
-/** V2: tiled preprocessing, Harris and descriptor matching, plus optimized ORB. */
+/** V2: V1 plus shared-memory tiling in Stage 1 (Gaussian), Stage 2 (Sobel and
+ *  tensor smoothing) and Stage 4 (train descriptors), and the ORB test pattern
+ *  in constant memory (Stage 3). */
 bool run_v2(
     const Image& imgA,
     const Image& imgB,
@@ -49,7 +51,33 @@ bool run_v2(
     StageTimings& timings,
     const StitchConfig& config = StitchConfig()
 );
+
+/** V3: V2 plus a parallel grid Top-K in Stage 2 (one block per cell) and
+ *  prefix-sum packing of the keypoints. */
 bool run_v3(
+    const Image& imgA,
+    const Image& imgB,
+    Image& output,
+    StageTimings& timings,
+    const StitchConfig& config = StitchConfig()
+);
+
+/** V4: V3 plus the remaining measured bottlenecks: page-locked inputs and two
+ *  streams (Stage 1), a fused Harris kernel (Stage 2), one warp per keypoint
+ *  (Stage 3) and per query descriptor (Stage 4), and the crop search on the
+ *  GPU (Stage 6). */
+bool run_v4(
+    const Image& imgA,
+    const Image& imgB,
+    Image& output,
+    StageTimings& timings,
+    const StitchConfig& config = StitchConfig()
+);
+
+/** V5: no new kernel; each stage runs its fastest measured version on a T4:
+ *  V4 for Stages 1, 2, 3 and 6, V2's shared-memory tiles for Stage 4, and the
+ *  V1 RANSAC kernels (the same in every version) for Stage 5. */
+bool run_v5(
     const Image& imgA,
     const Image& imgB,
     Image& output,

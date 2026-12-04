@@ -1,5 +1,5 @@
 // ============================================================================
-// stage3_orb.cu - Stage 3 (CUDA V1/V2): ORB descriptor (rotated BRIEF, 256 bits)
+// stage3_orb.cu - Stage 3 (CUDA V1/V2/V4): ORB descriptor (rotated BRIEF, 256 bits)
 //
 // Author  : Dang Le Duc Thinh (23120360)
 // Sources : see stage3_orb.cuh. Orientation, angle bin and the V1 binary tests
@@ -18,8 +18,16 @@
 // i.e. the same pair of the same rotation; lanes whose keypoints fall in
 // different angle bins are served one address at a time. How much V2 gains
 // over V1 therefore depends on how many bins a warp touches, which is what
-// profiling of V1/V2 has to show (Nsight Compute: constant-cache stalls and
-// L1 requests of the descriptor kernel).
+// the V1/V2 Stage 3 times show. V3 runs the V2 kernel.
+//
+// V4 maps one warp to one keypoint. With one thread per keypoint a medium
+// image gives only a few thousand threads, so most warp slots of the GPU stay
+// empty (Nsight Compute on a T4: about 12% achieved occupancy, 7% SM
+// throughput); 32 threads per keypoint give 32 times more warps to hide the
+// memory latency. Its pattern stays in global memory: the 32 lanes read 32
+// consecutive pairs of one rotation (128 contiguous bytes, one coalesced
+// load), whereas constant memory would serve 32 different addresses one at a
+// time.
 // ============================================================================
 #include "stage3_orb.cuh"
 
@@ -38,9 +46,10 @@ namespace
 const int kBlockSize = 64;
 const int kMaxConstantBins = 60;      // 60 x 256 x 4 B = 60 KB <= 64 KB constant bank
 const int kMaxCentroidRadius = 46340; // keeps radius * radius in ic_angle within int
+const int kWarpsPerBlockV4 = 4;       // V4: 4 keypoints (one warp each) per 128-thread block
 
-// All rotations of the test pattern, pair i of bin b at index b * 256 + i;
-// same byte layout as the V0 table (x1, y1, x2, y2 as int8).
+// V2/V3: all rotations of the test pattern, pair i of bin b at index
+// b * 256 + i; same byte layout as the V0 table (x1, y1, x2, y2 as int8).
 __constant__ char4 c_orb_pairs[kMaxConstantBins * kOrbBits];
 
 // Which pattern currently sits in c_orb_pairs (it is one table per program,
@@ -103,7 +112,7 @@ __global__ void orb_kernel_v1(const float* gray, int width, int height, Keypoint
 }
 
 // ----------------------------------------------------------------------------
-// V2: same mapping, pattern in constant memory
+// V2 (also V3): same mapping as V1, pattern in constant memory
 // ----------------------------------------------------------------------------
 
 // Same loop, bit order and comparisons as orb_descriptor_at in
@@ -132,6 +141,56 @@ __global__ void orb_kernel_v2(const float* gray, int width, int height, Keypoint
         desc[i].bits[word] = bits;
     }
 }
+
+// ----------------------------------------------------------------------------
+// V4: one warp per keypoint, same pattern table and tests as V1
+// ----------------------------------------------------------------------------
+
+// Orientation: lane l sums the disc pixels of columns dx = -r + l, -r + l + 32,
+// ... over all rows, then a fixed shuffle tree adds the 32 partial moments.
+// This adds in another order than V0's raster loop, so theta can differ in
+// the last bits (as with the GPU's FMA and atan2f); only a keypoint whose
+// angle lies exactly on a bin boundary could change bin.
+// Tests: in round w, lane l runs test 32 w + l and __ballot_sync packs the 32
+// results into word w (bit l = test 32 w + l, the bit order of
+// orb_descriptor_at). The 32 lanes read 32 consecutive pairs of one rotation,
+// i.e. 128 contiguous bytes of the pattern table.
+__global__ void orb_kernel_v4(const float* gray, int width, int height, Keypoint* kps,
+                              const int* count, int capacity, const int8_t* pattern,
+                              int bins, int radius, Descriptor* desc)
+{
+    const unsigned full = 0xffffffffu;
+    const int lane = threadIdx.x % 32;
+    const int i = blockIdx.x * kWarpsPerBlockV4 + threadIdx.x / 32;
+    if (i >= min(*count, capacity)) return;   // same i in the whole warp
+    const int cx = static_cast<int>(lroundf(kps[i].x));
+    const int cy = static_cast<int>(lroundf(kps[i].y));
+    float m10 = 0.0f, m01 = 0.0f;
+    for (int dy = -radius; dy <= radius; ++dy)
+        for (int dx = -radius + lane; dx <= radius; dx += 32)
+        {
+            if (dx * dx + dy * dy > radius * radius) continue;
+            const float v = gray_at(gray, width, height, cx + dx, cy + dy);
+            m10 += static_cast<float>(dx) * v;
+            m01 += static_cast<float>(dy) * v;
+        }
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+        m10 += __shfl_down_sync(full, m10, offset);
+        m01 += __shfl_down_sync(full, m01, offset);
+    }
+    const float theta = __shfl_sync(full, atan2f(m01, m10), 0);   // lane 0 holds the totals
+    if (lane == 0) kps[i].angle = theta;
+    const int8_t* rotated = pattern + static_cast<size_t>(angle_bin(theta, bins)) * kOrbBits * 4;
+    for (int word = 0; word < kOrbBits / 32; ++word)
+    {
+        const int8_t* p = rotated + 4 * (word * 32 + lane);
+        const float i1 = gray_at(gray, width, height, cx + p[0], cy + p[1]);
+        const float i2 = gray_at(gray, width, height, cx + p[2], cy + p[3]);
+        const unsigned bits = __ballot_sync(full, i1 < i2);
+        if (lane == 0) desc[i].bits[word] = bits;
+    }
+}
 } // namespace
 
 // ----------------------------------------------------------------------------
@@ -157,7 +216,7 @@ void initialize_stage3_cuda(int width, int height, int capacity, const StitchCon
                                      cudaMemcpyHostToDevice, stream));
     CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
     // V2 table: skipped when it already holds this pattern or cannot fit it
-    // (V1 still works; V2 then throws at launch).
+    // (V1 and V4 still work; V2 then throws at launch).
     if (bins <= kMaxConstantBins && !g_constant_pattern.holds(cfg))
     {
         g_constant_pattern.valid = false;
@@ -200,6 +259,18 @@ void compute_descriptors_v2(const float* gray, Keypoint* kps, const int* count, 
     if (work.capacity == 0) return;
     orb_kernel_v2<<<block_count(work.capacity), kBlockSize, 0, stream>>>(
         gray, work.width, work.height, kps, count, work.capacity, work.bins,
+        cfg.orb_centroid_radius, work.descriptors.data);
+    CHECK_LAST_CUDA_ERROR();
+}
+
+void compute_descriptors_v4(const float* gray, Keypoint* kps, const int* count, const StitchConfig& cfg,
+                            Stage3CudaWorkspace& work, cudaStream_t stream)
+{
+    validate_launch(gray, kps, count, cfg, work);
+    if (work.capacity == 0) return;
+    const int blocks = (work.capacity - 1) / kWarpsPerBlockV4 + 1;
+    orb_kernel_v4<<<blocks, kWarpsPerBlockV4 * 32, 0, stream>>>(
+        gray, work.width, work.height, kps, count, work.capacity, work.pattern.data, work.bins,
         cfg.orb_centroid_radius, work.descriptors.data);
     CHECK_LAST_CUDA_ERROR();
 }

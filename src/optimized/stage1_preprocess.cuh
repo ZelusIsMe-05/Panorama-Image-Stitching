@@ -51,9 +51,9 @@ void initialize_stage1_cuda(int width, int height, int channels, const StitchCon
                             Stage1CudaWorkspace& work, cudaStream_t stream = 0);
 
 /**
- * Host -> device copy of img into work.image (the pipeline times it as
- * transfer, not as Stage 1). img must match the workspace shape and stay
- * alive until the stream has executed the copy.
+ * Host -> device copy of img into work.image (the V1/V2 pipelines time it as
+ * part of Stage 1, and Stage 6 reuses work.image). img must match the
+ * workspace shape and stay alive until the stream has executed the copy.
  */
 void upload_stage1_input(const Image& img, Stage1CudaWorkspace& work, cudaStream_t stream = 0);
 
