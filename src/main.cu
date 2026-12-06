@@ -49,6 +49,7 @@ static PipelineFn select_version(int version) {
         case 3: return run_v3;
         case 4: return run_v4;
         case 5: return run_v5;
+        case 6: return run_v6;
 #endif
         default: return nullptr;
     }

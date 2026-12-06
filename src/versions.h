@@ -85,4 +85,15 @@ bool run_v5(
     const StitchConfig& config = StitchConfig()
 );
 
+/** V6: V5 plus, in Stage 6, the crop search on a transposed layout (coalesced
+ *  reads, (column, height) stack) and the panorama copied into a host buffer
+ *  allocated and page-locked before the timed stages. */
+bool run_v6(
+    const Image& imgA,
+    const Image& imgB,
+    Image& output,
+    StageTimings& timings,
+    const StitchConfig& config = StitchConfig()
+);
+
 #endif // VERSIONS_H
